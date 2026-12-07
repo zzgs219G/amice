@@ -2036,6 +2036,59 @@ fn descriptor_group_suffix(profile: &ProfilePackage, safe_names: &[&str]) -> Str
     format!("{}.n{}.h{:016x}", first, safe_names.len(), hash)
 }
 
+/// 读构建期种子盐（2026-12-07）。空 = 不加盐（保持历史行为）。
+///
+/// # 为什么这是 VMP 强度真正的根
+///
+/// 这个 seed 决定三件事，全是攻击者还原字节码的必经环节：
+///   ① token → fn_index 的映射（obfuscated_fn_token）
+///   ② descriptor 表每个字段的加密（encrypt_descriptor_field：
+///      code_offset / code_len / bytecode_key / guard）
+///   ③ 解码链的密钥流（key_stream_byte 用 key 派生，key 来自 descriptor）
+///
+/// 而它原来的全部输入【都是可预测的】：
+///   固定常量 0x8f2f... + profile.manifest.version/name + 三个 scope 枚举
+///   + 函数名（符号表可查）
+/// → 攻击者拿公开的 profile + 函数名，能自己算出一模一样的 seed
+/// → descriptor 表可解、token 可反算、解码 key 可知
+///
+/// 加盐后每次构建 seed 不同，上述三步全部不可预测。
+///
+/// # 为什么用环境变量
+///
+/// 与 AMICE_VM_BUILD_SALT 同一理由：profile 是声明式的，塞随机数进去会
+/// 破坏「同 profile 编译可复现」这个调试前提。环境变量天然是构建期输入。
+///
+/// ⚠️ 与 AMICE_VM_BUILD_SALT 刻意【分成两个变量】：
+///    function_key 盐控制「字节码怎么编码」，这个控制「解释器怎么还原」。
+///    分开后可以只开其中一个做对比实验，排查时能定位是哪一层。
+fn descriptor_build_salt() -> u64 {
+    // 不缓存：每模块只调一次，读 env 开销可忽略；缓存会让测试无法逐用例改。
+    match std::env::var("AMICE_VM_DESCRIPTOR_SALT") {
+        Err(_) => 0,
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                return 0;
+            }
+            let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16)
+            } else {
+                t.parse::<u64>()
+            };
+            match parsed {
+                Ok(x) => x,
+                Err(_) => {
+                    eprintln!(
+                        "warning: AMICE_VM_DESCRIPTOR_SALT={t:?} 无法解析（要十进制或 0x 十六进制），按未设置处理"
+                    );
+                    0
+                }
+            }
+        }
+    }
+}
+
 fn descriptor_table_seed(profile: &ProfilePackage, safe_names: &[&str]) -> u64 {
     let mut state = runtime::splitmix64(0x8f2f_0e37_6c91_f0d5 ^ profile.manifest.version as u64);
     state = stable_mix_bytes(state, profile.manifest.name.as_bytes());
@@ -2043,6 +2096,12 @@ fn descriptor_table_seed(profile: &ProfilePackage, safe_names: &[&str]) -> u64 {
     state = stable_mix_bytes(state, format!("{:?}", profile.runtime.entry).as_bytes());
     state = stable_mix_bytes(state, format!("{:?}", profile.runtime.dispatch).as_bytes());
     state = stable_mix_bytes(state, format!("{:?}", profile.bytecode.scope).as_bytes());
+    // 盐参与混合：非 0 时改变 token 映射、descriptor 加密与解码密钥流。
+    // 放在函数名之前混入，使盐影响【后续所有】name 的组合结果。
+    let salt = descriptor_build_salt();
+    if salt != 0 {
+        state = stable_mix_bytes(state, &salt.to_le_bytes());
+    }
     for name in safe_names {
         state = stable_mix_bytes(state, name.as_bytes());
     }
@@ -2062,4 +2121,56 @@ fn private_symbol_name(kind: &str, suffix: &str) -> String {
     kind.hash(&mut hasher);
     suffix.hash(&mut hasher);
     format!(".L__{:016x}", hasher.finish())
+}
+
+#[cfg(test)]
+mod salt_tests {
+    use super::*;
+
+    /// 2026-12-07：descriptor seed 的盐必须真的改变结果。
+    ///
+    /// 这个 seed 决定 token 映射、descriptor 表加密、解码密钥流 ——
+    /// 攻击者还原字节码的三道必经环节。原来它的输入全可预测
+    /// （固定常量 + profile 名 + scope 枚举 + 函数名），能被离线算出。
+    ///
+    /// 本条钉住：不设盐可复现（向后兼容）、不同盐不同（盐生效）、
+    /// 同盐可复现（盐是确定性输入）。
+    fn test_profile() -> ProfilePackage {
+        // 用内置 profile，避免依赖外部文件
+        ProfilePackage::builtin_test().expect("builtin profile")
+    }
+
+    fn seed_with_salt(salt: Option<&str>) -> u64 {
+        unsafe {
+            match salt {
+                Some(v) => std::env::set_var("AMICE_VM_DESCRIPTOR_SALT", v),
+                None => std::env::remove_var("AMICE_VM_DESCRIPTOR_SALT"),
+            }
+        }
+        let p = test_profile();
+        let names = ["fn_a", "fn_b"];
+        let s = descriptor_table_seed(&p, &names);
+        unsafe { std::env::remove_var("AMICE_VM_DESCRIPTOR_SALT") };
+        s
+    }
+
+    #[test]
+    fn descriptor_salt_changes_seed_but_stays_reproducible() {
+        // ① 无盐：必须可复现（否则历史产物无法重打）
+        let a = seed_with_salt(None);
+        let b = seed_with_salt(None);
+        assert_eq!(a, b, "无盐时 seed 必须可复现");
+
+        // ② 不同盐：必须不同（否则盐没生效）
+        let c = seed_with_salt(Some("0x11111111"));
+        let d = seed_with_salt(Some("0x22222222"));
+        assert_ne!(c, d, "不同盐必须产出不同 seed —— 否则 descriptor 表仍可离线解密");
+
+        // ③ 加盐后与无盐不同
+        assert_ne!(a, c, "加盐后 seed 必须与无盐不同");
+
+        // ④ 同一盐：必须可复现
+        let e = seed_with_salt(Some("0x11111111"));
+        assert_eq!(c, e, "同一盐必须可复现");
+    }
 }

@@ -1890,10 +1890,7 @@ fn pack_instruction_records(records: Vec<InstructionRecord>) -> anyhow::Result<V
 ///    逆变换顺序是 bit_unpack → varint → rol → ror → add → xor，本函数
 ///    处于 varint 位置，后续四步会再叠加到填充字节上，最终磁盘形态完全
 ///    无序。若改到流水线末尾填，会破坏 runtime 的 key 流对齐。
-fn encode_varint_records(
-    records: Vec<InstructionRecord>,
-    key: u64,
-) -> anyhow::Result<Vec<u8>> {
+fn encode_varint_records(records: Vec<InstructionRecord>, key: u64) -> anyhow::Result<Vec<u8>> {
     let total_len = records
         .iter()
         .map(|record| record.decoded_width as usize)

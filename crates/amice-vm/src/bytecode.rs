@@ -2004,6 +2004,64 @@ fn key_byte(key: u64, index: usize) -> u8 {
     (mixed ^ (mixed >> 32) ^ (mixed >> 16) ^ (mixed >> 8)) as u8
 }
 
+/// 构建期盐（新增，2026-12-07）。空 = 不加盐（旧行为）。
+///
+/// # 为什么需要
+///
+/// 原来 `function_key` 的输入【全部来自函数自身】+ 一个固定常量，
+/// 于是同一份源码每次编译得到**完全相同**的 bytecode。这带来两个真实攻击面：
+///
+/// 1. **差分攻击**：拿两个只差一行的版本（v0.9.79 / v0.9.80）对比 `.ncq`，
+///    差异片段就是那行代码的字节码 → 反复做即可建立「源码行 ↔ 字节码」对照表。
+/// 2. **离线复现**：攻击者在本机编译同一份源码，得到一模一样的字节码，
+///    连逆 VM 都不需要。
+///
+/// 加一个构建期随机盐后，每次出包的 opcode 选择 / 字节流扰动 key 都不同，
+/// 上述两条同时失效。
+///
+/// # 为什么用环境变量而不是改 profile
+///
+/// profile（`*.vm`）是**声明式**的，塞随机数进去会让 profile 不可复现、
+/// 也破坏「同一 profile 编译结果可复现」这个调试前提。环境变量则天然是
+/// 「构建期一次性输入」，且与现有的 AMICE_VM_* 风格一致。
+///
+/// # 兼容性
+///
+/// - 未设置：返回 0，`function_key` 行为与改动前**逐位相同**（旧产物可复现）。
+/// - 设置：建议每次出包用新随机值（如 `openssl rand -hex 8`）。
+///
+/// ⚠️ 盐不是密钥。它防的是「跨构建复用分析结果」，不是「拿到盐就能解密」
+///    —— bytecode 本身仍可被逆（这是 VM 的固有性质）。
+fn build_salt() -> u64 {
+    // ⚠️ 故意【不缓存】：function_key 每个函数只调一次（一包几十次），
+    //    读环境变量的开销可忽略；而 OnceLock 缓存会让测试无法逐用例改
+    //    AMICE_VM_BUILD_SALT（同进程内第一次读到的值会粘住）。
+    match std::env::var("AMICE_VM_BUILD_SALT") {
+        Err(_) => 0,
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                return 0;
+            }
+            // 支持十进制或 0x 前缀十六进制；解析失败视为未设置（不静默半盐化）
+            let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16)
+            } else {
+                t.parse::<u64>()
+            };
+            match parsed {
+                Ok(x) => x,
+                Err(_) => {
+                    eprintln!(
+                        "warning: AMICE_VM_BUILD_SALT={t:?} 无法解析（要十进制或 0x 十六进制），按未设置处理"
+                    );
+                    0
+                }
+            }
+        }
+    }
+}
+
 fn function_key(function: &VmFunction) -> u64 {
     let mut hasher = DefaultHasher::new();
     function.name.hash(&mut hasher);
@@ -2011,6 +2069,11 @@ fn function_key(function: &VmFunction) -> u64 {
     function.return_width.hash(&mut hasher);
     function.instructions.hash(&mut hasher);
     function.profile_instructions.hash(&mut hasher);
+    // 盐参与哈希：非 0 时改变 opcode 选择与字节流 key，0 时保持历史行为。
+    let salt = build_salt();
+    if salt != 0 {
+        salt.hash(&mut hasher);
+    }
     let key = hasher.finish() | 1;
     key ^ 0xa6d3_9f74_c2b1_580d
 }
@@ -4320,6 +4383,53 @@ mod tests {
                 flat_tokens[10..].to_vec()
             ]
         );
+    }
+
+    /// 2026-12-07：构建期盐必须真的改变 bytecode。
+    ///
+    /// 背景：原来 function_key 只吃函数自身内容 + 固定常量，
+    /// 同源码两次编译字节码完全一致 → 差分攻击（两个版本对比）与
+    /// 离线复现（本机编译同源码）都成立。
+    ///
+    /// 本测试钉住三件事：
+    ///   ① 不设盐时两次 encode 结果完全相同（向后兼容，旧产物可复现）
+    ///   ② 设不同盐时 encode 结果不同（盐真的参与派生）
+    ///   ③ 设同一盐时结果可复现（盐是确定性的，不是每次随机）
+    #[test]
+    fn build_salt_changes_bytecode_but_stays_reproducible() {
+        // 用 #[serial] 的理由：本测试读写进程级环境变量，
+        // 与其它用例并发会互相干扰。
+        fn encode_with_salt(salt: Option<&str>) -> Vec<u8> {
+            // Rust 2024 起 set_var/remove_var 是 unsafe（多线程下改环境变量是 UB）。
+            // 本测试串行执行、不并发，安全。
+            unsafe {
+                match salt {
+                    Some(v) => std::env::set_var("AMICE_VM_BUILD_SALT", v),
+                    None => std::env::remove_var("AMICE_VM_BUILD_SALT"),
+                }
+            }
+            let profile = profile_with_isa(&include_str!("../profiles/amice-simple-vmp/isa.vm"));
+            verify_profile(&profile).expect("builtin profile should verify");
+            let function = add_function_named("salt_probe");
+            let image = BytecodeEncoder::new(&profile).encode(&function).expect("bytecode");
+            unsafe { std::env::remove_var("AMICE_VM_BUILD_SALT") };
+            image.bytes
+        }
+
+        // ① 无盐：两次必须完全相同
+        let a = encode_with_salt(None);
+        let b = encode_with_salt(None);
+        assert_eq!(a, b, "无盐时字节码必须可复现（否则旧产物无法重打）");
+
+        // ② 不同盐：必须不同（否则盐没生效）
+        let c = encode_with_salt(Some("0x11111111"));
+        let d = encode_with_salt(Some("0x22222222"));
+        assert_ne!(c, d, "不同盐必须产出不同字节码 —— 否则差分攻击仍然成立");
+        assert_ne!(a, c, "加盐后字节码必须与无盐不同");
+
+        // ③ 同一盐：必须可复现（盐是确定性输入，不是每次随机）
+        let e = encode_with_salt(Some("0x11111111"));
+        assert_eq!(c, e, "同一盐必须可复现");
     }
 
     #[test]

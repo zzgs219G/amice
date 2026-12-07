@@ -32,6 +32,11 @@
 //! 由环境变量 `AMICE_OBF_SKIP_SECTIONS` 指定要排除的段（逗号分隔），
 //! 默认 `.ncx`。留空 = 恢复旧行为（对所有段都混淆）。
 
+// ⚠️ ModuleExt 必须导入：read_function_annotate 是它的 trait 方法。
+//    缺这行时，只在 --no-default-features --features llvmXX,android-ndk
+//    组合下报 E0599（CI 的发版构建正是这个组合），本地默认 feature 编译
+//    通过 —— 典型的"本地永远绿的"盲区，2026-12-07 发版时才暴露。
+use amice_llvm::inkwell2::ModuleExt;
 use amice_plugin::inkwell::values::{FunctionValue, GlobalValue};
 use std::sync::OnceLock;
 
@@ -65,7 +70,11 @@ fn skip_list() -> &'static Vec<String> {
 ///    （当前是 "+no_obf"）。
 /// ⚠️ 读 annotate 需要 &mut Module，所以本函数要 module 参数。
 ///    各 pass 在循环前已快照函数列表（Vec<FunctionValue>），可安全传入。
-pub fn should_skip(function: FunctionValue<'_>, module: &mut amice_plugin::inkwell::module::Module<'_>) -> bool {
+// ⚠️ 显式同名生命周期 'a：read_function_annotate 要求 function 与 module
+//    同一 'ctx（&mut Module<'a> 对 'a 不变），写成两个 '_ 时推断不出
+//    '1: '2 的关系 → E0599 之后紧接着的 "lifetime may not live long enough"。
+//    这个错误同样只在 --no-default-features + android-ndk 组合下出现。
+pub fn should_skip<'a>(function: FunctionValue<'a>, module: &mut amice_plugin::inkwell::module::Module<'a>) -> bool {
     // ① 段名判据（快，先查）
     let list = skip_list();
     if !list.is_empty() {

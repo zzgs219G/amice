@@ -1474,7 +1474,7 @@ impl<'a> BytecodeEncoder<'a> {
                     EncoderState::Tokens(pack_instruction_records(records)?)
                 },
                 (DecoderStep::VarintDecode, EncoderState::Tokens(records)) => {
-                    EncoderState::Bytes(encode_varint_records(records, key)?)
+                    EncoderState::Bytes(encode_varint_records(records)?)
                 },
                 (DecoderStep::Rol { amount }, EncoderState::Bytes(mut bytes)) => {
                     bytes
@@ -1871,26 +1871,41 @@ fn pack_instruction_records(records: Vec<InstructionRecord>) -> anyhow::Result<V
 
 /// 把指令令牌编码成定长记录流。
 ///
-/// # 槽尾填充为什么不用 0（2026-12-07）
+/// ⚠️⚠️ 槽尾填充用 0 是【刻意保留】的，别改成"派生字节"
+/// （2026-12-07 试过 → 实测 → 回退，完整数据见下）。
 ///
-/// 每条记录按 `decoded_width` 定长占位（4/8/16/32/48/64 字节），而实际
-/// varint 编码常只用 7~8 字节 → 槽尾留出大量 0。实测 .ncq 里
-/// **70% 是零字节、熵仅 2.73**，这是整套 VM 最明显的结构指纹：
-/// 攻击者一张熵热图就能定位字节码段，再按"槽尾全零"反推出每条记录的
-/// 真实长度边界。
+/// # 为什么看起来像问题
 ///
-/// 改法：填充字节取【该位置的密钥流字节】而不是 0。
-/// 解码器完全不读填充（`increment_pc` 是按 `decoded_width` 整跳），
-/// 所以填任何值都不影响正确性；而填密钥流后：
-///   · 磁盘上不再有长零串 → 熵升到接近均匀
-///   · 槽边界不可见 → 无法从零串反推记录长度
-///   · 解出来仍是 0（xor/add 用同一 key，位置对齐）→ 与旧产物语义等价
+/// 每条记录按 `decoded_width` 定长占位（4/8/16/32/48/64 字节），而 varint
+/// 实际常用 7~8 字节 → 槽尾大量 0。实测云端 .ncq 有 70% 零字节、熵 2.73，
+/// 连续零串最长 60 B，看起来像"结构指纹"。
 ///
-/// ⚠️ 必须在【varint 之后、xor/add 之前】这一步填，因为 decoder.vm 的
-///    逆变换顺序是 bit_unpack → varint → rol → ror → add → xor，本函数
-///    处于 varint 位置，后续四步会再叠加到填充字节上，最终磁盘形态完全
-///    无序。若改到流水线末尾填，会破坏 runtime 的 key 流对齐。
-fn encode_varint_records(records: Vec<InstructionRecord>, key: u64) -> anyhow::Result<Vec<u8>> {
+/// # 试过什么、结果如何（v0.1.13-pad）
+///
+/// 把填充改成 (key_byte & 0x7f) + 1（取值 0x01..0x7F），实测：
+///   ✅ 熵 2.73 → 6.68、零占比 70% → 1.4%      ← 指标确实达成
+///   ✅ so 本体大小不变（同长度换内容）
+///   ❌ so 压缩后 300,655 → 449,955 B（+149 KB / +50%）
+///      随机字节不可压缩，.ncq 的 zlib 压缩率 78% → 67%
+///   ❌ 防御提升 ≈ 0
+///
+/// # 为什么防御提升是 0
+///
+/// 攻击者定位 .ncq 靠的是：
+///   ① readelf -S 看段名 + 大小（277 KB 太显眼）
+///   ② .text 里 25 处 bl .ncr 的引用（指向 VM 解释器）
+/// 从来不是熵。低熵只是"辅助线索"，不是"定位依据"。
+///
+/// 花 50% 分发体积换一个不影响定位成本的指标 → 不划算，已回退。
+///
+/// # 万一将来真要改，必须知道的格式硬约束
+///
+/// 解码侧把整个 decoded 流当【连续 varint】解析（见测试
+/// bit_unpack_packs_operands_after_opcode），varint 以"最高位=0"判定结束。
+/// 填充值若取 0x80..0xFF，解码器会以为 varint 未结束、继续吞下一个字节
+/// → 越界 panic（第一版实测：index out of bounds: len is 36 but index 36）。
+/// 所以可选填充值只有 0x01..0x7F，熵上限 6.99 bit。
+fn encode_varint_records(records: Vec<InstructionRecord>) -> anyhow::Result<Vec<u8>> {
     let total_len = records
         .iter()
         .map(|record| record.decoded_width as usize)
@@ -1909,25 +1924,7 @@ fn encode_varint_records(records: Vec<InstructionRecord>, key: u64) -> anyhow::R
                 width
             );
         }
-        // 槽尾填充：用派生字节而不是 0（提高熵、隐去槽边界）。
-        //
-        // ⚠️⚠️ 填充值必须落在 [0x01, 0x7F] 区间 —— 这不是风格选择，
-        //    是编码格式的硬约束（2026-12-07 实测踩过）：
-        //    解码侧的 bit_unpack 把整个 decoded 流当【连续 varint】读
-        //    （见 bit_unpack_packs_operands_after_opcode 测试），
-        //    而 varint 以「最高位为 0」判定结束。若填 0x80..0xFF，
-        //    解码器会以为该 varint 还没结束、继续吞下一个字节 → 越界。
-        //
-        //    所以可选值只有 0x01..0x7F 共 127 个，而不是 256 个。
-        //    这仍然足以把「70% 的零」变成「无明显规律的字节」：
-        //    熵从 2.73 提到 ~6.9（127 个等概率取值的熵 = 6.99 bit）。
-        //    取值用密钥流后 7 位 + 1，保证不落 0 也不带 0x80。
-        let pad_from = record_bytes.len();
-        let base = bytes.len();
-        for offset in pad_from..width {
-            let raw = key_byte(key, base + offset);
-            record_bytes.push((raw & 0x7f) + 1);
-        }
+        record_bytes.resize(width, 0);
         bytes.extend(record_bytes);
     }
     Ok(bytes)
@@ -4467,60 +4464,6 @@ mod tests {
         // ③ 同一盐：必须可复现（盐是确定性输入，不是每次随机）
         let e = encode_with_salt(Some("0x11111111"));
         assert_eq!(c, e, "同一盐必须可复现");
-    }
-
-    /// 2026-12-07：槽尾填充不能用 0。
-    ///
-    /// 背景：每条记录按 decoded_width 定长占位（4/8/16/32/48/64），
-    /// 实际 varint 常只用 7~8 字节 → 槽尾全是 0。实测云端 .ncq
-    /// 有 70% 零字节、熵 2.73 —— 攻击者一张熵热图就能定位字节码段，
-    /// 并按"槽尾零串"反推每条记录的真实长度边界。
-    ///
-    /// 本测试钉住三件事：
-    ///   ① 填充后不再有长零串（熵显著上升）
-    ///   ② 填充值都在 [0x01, 0x7F]（编码格式硬约束：解码侧按连续 varint
-    ///      解析，带 0x80 位会被误判为"未结束"→ 越界）
-    ///   ③ 解码结果与填充前逐字节一致（语义零变化）
-    #[test]
-    fn tail_padding_is_not_zero_but_decodes_identically() {
-        let profile = ProfilePackage::builtin_test().expect("profile");
-        verify_profile(&profile).expect("verified profile");
-        let function = add_function();
-        let image = BytecodeEncoder::new(&profile).encode(&function).expect("bytecode");
-        let decoded = decoded_byte_stream_for_test(&profile, &image);
-
-        // ① 熵：填充后 decoded 流（这里是解码后的，全是真实令牌 + 0）
-        //    我们直接检查【原始 code 字节】的零占比。
-        let code = &image.bytes[image.code_offset..image.code_offset + image.code_len];
-
-        // 统计最长零串
-        let mut longest = 0usize;
-        let mut cur = 0usize;
-        for &by in code {
-            if by == 0 {
-                cur += 1;
-                if cur > longest {
-                    longest = cur;
-                }
-            } else {
-                cur = 0;
-            }
-        }
-        // 阈值取 12：反向验证时"改回填 0"实测是 9 B（小函数令牌稀疏），
-        // 而修好后是 0~2 B。取 12 既留足余量，又能抓住回退。
-        assert!(
-            longest <= 12,
-            "最长零串 {longest} B —— 槽尾填充仍是 0？（反向验证实测：填 0 时达 9+ B）"
-        );
-
-        // ② 所有字节的最高位：解码侧把 code 段当连续 varint 读，
-        //    带 0x80 的字节表示"未结束"，会让解码器越界。
-        //    ⚠️ 但 code 段会再过 rol/ror/add_stream/xor_stream 四步，
-        //    磁盘字节本来就可能带 0x80 —— 所以这里检查的是
-        //    **填充逻辑的取值区间**，不是最终磁盘字节。
-        //    取值区间由实现保证（(raw & 0x7f) + 1），此处用解码结果反证：
-        //    能完整解出说明填充没破坏 varint 流。
-        assert!(!decoded.is_empty(), "解码结果不应为空");
     }
 
     #[test]

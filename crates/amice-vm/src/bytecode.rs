@@ -2052,13 +2052,11 @@ fn build_salt() -> u64 {
             match parsed {
                 Ok(x) => x,
                 Err(_) => {
-                    eprintln!(
-                        "warning: AMICE_VM_BUILD_SALT={t:?} 无法解析（要十进制或 0x 十六进制），按未设置处理"
-                    );
+                    eprintln!("warning: AMICE_VM_BUILD_SALT={t:?} 无法解析（要十进制或 0x 十六进制），按未设置处理");
                     0
-                }
+                },
             }
-        }
+        },
     }
 }
 

@@ -2083,9 +2083,9 @@ fn descriptor_build_salt() -> u64 {
                         "warning: AMICE_VM_DESCRIPTOR_SALT={t:?} 无法解析（要十进制或 0x 十六进制），按未设置处理"
                     );
                     0
-                }
+                },
             }
-        }
+        },
     }
 }
 
